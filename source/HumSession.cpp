@@ -32,13 +32,18 @@ void HumSession::startListening()
     const auto s = settings();
     if (devices == nullptr)
         devices = std::make_unique<juce::AudioDeviceManager>();
+    if (s.mic.isNotEmpty() && ! microphones().contains (s.mic)) // JUCE would quietly record from another one
+    {
+        setStatus (HumState::idle, s.mic + " isn't connected. Choose another microphone.", true);
+        return;
+    }
 
     captured = 0;
     captureStartMs = 0;
     beatZeroMs = 0;
     click = s.click;
 
-    const auto error = devices->initialise (1, 0, nullptr, true, s.mic);
+    const auto error = devices->initialise (2, 0, nullptr, true, s.mic); // on an interface the microphone may be in input 2
     if (error.isNotEmpty() || devices->getCurrentAudioDevice() == nullptr)
     {
         setStatus (HumState::idle, "Can't open the microphone. " + (error.isNotEmpty() ? error : juce::String ("Check Windows Settings > Privacy > Microphone.")), true);
@@ -106,7 +111,20 @@ void HumSession::cancel()
 {
     closeMicrophone();
     stopThread (5000);
-    working = HumState::idle;
+    if (working != HumState::idle)
+        setStatus (HumState::idle, "Cancelled.");
+    else
+        sendChangeMessage();
+}
+
+void HumSession::nudge (int steps)
+{
+    {
+        const juce::ScopedLock l (lock);
+        offsetSteps -= steps;
+        if (! analysis.notes.empty() && ! audioAnchored)
+            current.delay = juce::jlimit (0.0, 0.5, current.delay - steps * 15 / analysisBpm);
+    }
     sendChangeMessage();
 }
 
@@ -143,7 +161,7 @@ void HumSession::run()
     request.direction = s.direction;
     request.root = s.root;
     request.scale = s.scale;
-    request.draft = quantise (request.raw, { request.bpm, audioAnchored, s.root, s.scale });
+    request.draft = quantise (request.raw, { request.bpm, audioAnchored, s.root, s.scale, s.delay });
     {
         const juce::ScopedLock l (lock);
         offsetSteps = request.draft.offsetSteps;
@@ -166,9 +184,14 @@ void HumSession::run()
         return text;
     };
 
+    const double seconds = (double) audio.size() / audioRate;
+    const juce::String limit = seconds - audioZero > maxBars * 240 / request.bpm - 0.5 ? " Stopped at " + juce::String (maxBars) + " bars, the limit."
+                             : seconds >= maxSeconds                                   ? " Stopped after " + juce::String ((int) maxSeconds) + " seconds, the limit."
+                                                                                       : juce::String();
+
     if (s.ais == 0)
     {
-        setStatus (HumState::idle, describe (draft) + ". Transcribed without AI.");
+        setStatus (HumState::idle, describe (draft) + "." + limit + " Transcribed without AI.");
         return;
     }
 
@@ -182,12 +205,12 @@ void HumSession::run()
     if (reply.clip)
     {
         onClip (*reply.clip);
-        setStatus (HumState::idle, (reply.clip->title.isNotEmpty() ? reply.clip->title + ": " : juce::String()) + describe (*reply.clip) + ". By " + namesOf (reply.by) + "."
+        setStatus (HumState::idle, (reply.clip->title.isNotEmpty() ? reply.clip->title + ": " : juce::String()) + describe (*reply.clip) + "." + limit + " By " + namesOf (reply.by) + "."
                                        + (reply.error.isNotEmpty() ? " " + reply.error : juce::String()));
     }
     else
     {
-        setStatus (HumState::idle, reply.error + " Showing the plain transcription.", true);
+        setStatus (HumState::idle, reply.error + limit + " Showing the plain transcription.", true);
     }
 }
 
@@ -241,13 +264,16 @@ void HumSession::setStatus (HumState newState, const juce::String& text, bool is
 
 void HumSession::timerCallback()
 {
-    if (captured >= (int) capture.size() && ! capture.empty())
+    const double begin = beatZeroMs > 0 ? beatZeroMs : captureStartMs;
+    const bool clipFull = begin > 0 && nowMs() - begin > maxBars * 240000.0 / bpm + settings().delay * 1000;
+    if (clipFull || (captured >= (int) capture.size() && ! capture.empty()))
         finishListening();
 }
 
 void HumSession::audioDeviceAboutToStart (juce::AudioIODevice* device)
 {
     captureRate = device->getCurrentSampleRate();
+    captureLatency = device->getInputLatencyInSamples();
     capture.assign ((size_t) (captureRate * maxSeconds), 0.0f);
     captured = 0;
 }
@@ -257,19 +283,22 @@ void HumSession::audioDeviceIOCallbackWithContext (const float* const* in, int n
     for (int c = 0; c < numOut; ++c)
         if (out[c] != nullptr)
             juce::FloatVectorOperations::clear (out[c], n);
-    if (numIn < 1 || in[0] == nullptr)
+    if (numIn < 1)
         return;
 
     if (captureStartMs == 0)
-        captureStartMs = nowMs() - n * 1000.0 / captureRate;
+        captureStartMs = nowMs() - juce::jmax (n, captureLatency) * 1000.0 / captureRate;
 
     const int at = captured, count = juce::jmin (n, (int) capture.size() - at);
     if (count <= 0)
         return;
-    juce::FloatVectorOperations::copy (capture.data() + at, in[0], count);
+    auto* take = capture.data() + at; // still zero from audioDeviceAboutToStart
+    for (int c = 0; c < numIn; ++c)
+        if (in[c] != nullptr)
+            juce::FloatVectorOperations::add (take, in[c], count);
     captured = at + count;
 
-    const auto range = juce::FloatVectorOperations::findMinAndMax (in[0], count);
+    const auto range = juce::FloatVectorOperations::findMinAndMax (take, count);
     const float peak = juce::jmax (-range.getStart(), range.getEnd());
     level = juce::jmax (peak, level * 0.85f);
 }

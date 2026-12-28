@@ -5,7 +5,9 @@
 // GHumTests wav <folder>     render every preset playing a short line
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
+#include <cstdlib>
 #include <iostream>
+#include <thread>
 
 using namespace ghum;
 
@@ -112,6 +114,42 @@ static void testHum()
     CHECK (analyseHum (nothing.data(), (int) nothing.size(), 48000, 0).notes.size() <= 1, "noise makes notes");
     CHECK (analyseHum (nothing.data(), 10, 48000, 0).notes.empty(), "ten samples");
     CHECK (quantise ({}, {}).clip.notes.empty(), "nothing to quantise");
+
+    // "Mm-mm-mm" on one pitch: the level only sags between the notes. Then the same through a very quiet microphone.
+    Singer mm;
+    mm.breath = 0.001f;
+    auto soft = sing ({ { 0, 17, 60 } }, mm);
+    const double stepLength = 48000 * 15 / 145.0;
+    for (size_t i = 0; i < soft.size(); ++i)
+        for (int n = 1; n < 4; ++n)
+            if (const double away = std::abs ((double) i - 48000 * 0.535 - n * 4 * stepLength) / (48000 * 0.06); away < 1)
+                soft[i] *= juce::Decibels::decibelsToGain ((float) (-2.5 * (1 + std::cos (away * juce::MathConstants<double>::pi))));
+    for (const float gain : { 1.0f, 0.008f })
+    {
+        auto copy = soft;
+        for (auto& v : copy) v *= gain;
+        const auto notes = quantise (analyseHum (copy.data(), (int) copy.size(), 48000, 0.5).notes, { 145 }).clip.notes;
+        CHECK (notes.size() == 4 && notes[1].step == 4 && notes[2].step == 8 && notes[3].step == 12, "soft repeats at gain " << gain << ": " << show (notes));
+    }
+
+    std::vector<float> clicks (48000 * 3, 0.0f);
+    for (size_t i = 0; i < clicks.size(); ++i)
+    {
+        const double t = std::fmod ((double) i / 48000, 60 / 145.0);
+        clicks[i] = (float) (0.2 * std::sin (juce::MathConstants<double>::twoPi * 1500 * t) * std::exp (-t / 0.01));
+    }
+    CHECK (analyseHum (clicks.data(), (int) clicks.size(), 48000, 0).notes.empty(), "the metronome makes notes");
+
+    const float sixteenth = 15 / 145.0f;
+    const auto crowded = quantise ({ { 0, sixteenth, 60, 0.9f }, { 3.6f * sixteenth, sixteenth, 62, 0.9f }, { 4.4f * sixteenth, sixteenth, 64, 0.9f }, { 8 * sixteenth, sixteenth, 65, 0.9f } }, { 145 });
+    CHECK (crowded.clip.notes.size() == 4, "a quick note was dropped: " << show (crowded.clip.notes));
+
+    const std::vector<RawNote> shout { { 0, 0.2f, 60, 0.95f }, { 0.5f, 0.2f, 62, 0 } };
+    CHECK (quantise (shout, {}).clip.notes.size() == 2, "shout");
+    auto quiet = sing ({ { 0, 1, 64 }, { 4, 8, 60 }, { 14, 8, 62 }, { 24, 8, 65 }, { 34, 8, 60 }, { 44, 8, 62 } }, [] { Singer s; s.breath = 0.00002f; return s; }());
+    for (size_t i = 0; i < quiet.size(); ++i) quiet[i] *= i < (size_t) (48000 * (0.5 + 2.5 * 15 / 145.0)) ? 4.0f : 0.048f;
+    for (const auto& n : quantise (analyseHum (quiet.data(), (int) quiet.size(), 48000, 0.5).notes, { 145 }).clip.notes)
+        CHECK (n.velocity >= 30, "a note after a shout has velocity " << n.velocity);
 }
 
 static void testReplies()
@@ -128,6 +166,8 @@ static void testReplies()
     for (auto* bad : { "", "no", "{", "{}", "{\"notes\":[]}", "{\"notes\":5}", "[1,2]", "{\"notes\":[1,null,{}]}", "}{" })
         CHECK (! parseClip (bad), "accepted: " << bad);
     CHECK (parseClip (good->toJson())->notes.size() == 2, "clip round trip");
+    const auto tied = parseClip (R"({"bars":1,"notes":[{"step":0,"length":1.25,"pitch":64},{"step":1,"length":2,"pitch":64},{"step":1,"length":1,"pitch":60},{"step":4,"length":1,"pitch":64},{"step":4,"length":2,"pitch":64}]})");
+    CHECK (tied && show (tied->notes) == "E4@0/1 E4@1/2 C4@1/1 E4@4/2 ", "overlaps on one pitch: " << (tied ? show (tied->notes) : juce::String ("nothing")));
 
     juce::MemoryOutputStream stream;
     CHECK (good->toMidiFile (145).writeTo (stream), "write MIDI");
@@ -344,6 +384,85 @@ static void testTiming()
         off += m.isNoteOff();
     }
     CHECK (on == 14 && off == on, "arp note on/off " << on << "/" << off); // 15 steps, one rest
+
+    // A key held since before the host started: the arp moves onto the song's grid.
+    arp.reset();
+    patch.v[step1 + 2] = stepOn;
+    juce::MidiBuffer key, sound;
+    key.addEvent (juce::MidiMessage::noteOn (1, 50, (juce::uint8) 100), 0);
+    arp.process (key, sound, { 0.1, 1 / 24000.0, false }, 6000, false, patch);
+    sound.clear();
+    arp.process ({}, sound, { 8, 1 / 24000.0, true }, 24000, true, patch);
+    on = 0;
+    for (auto m : sound)
+        if (m.getMessage().isNoteOn())
+        {
+            ++on;
+            CHECK (m.samplePosition % 6000 <= 1, "arp off the song's grid at " << m.samplePosition / 6000.0);
+        }
+    CHECK (on == 4, "arp notes in one beat: " << on);
+}
+
+// Level of the last half second after `seconds` of playing.
+static float playFor (Processor& p, double seconds, const std::vector<std::pair<int, juce::MidiMessage>>& events = {})
+{
+    juce::AudioBuffer<float> out (2, (int) (48000 * seconds));
+    render (p, out, events, 512);
+    return out.getMagnitude (out.getNumSamples() - 24000, 24000);
+}
+
+static void testHangingNotes()
+{
+    std::cout << "hanging notes and silence\n";
+    using M = juce::MidiMessage;
+    const Preset organ { "Organ", { { ampS, 1 }, { ampR, 0.05f }, { delayMix, 0 }, { reverbMix, 0 } }, nullptr };
+    {
+        Processor p;
+        p.prepareToPlay (48000, 512);
+        applyPreset (p.apvts, organ);
+        Clip draft, final;
+        draft.notes = { { 0, 8, 60, 100 } };
+        final.notes = { { 0, 1, 72, 100 } };
+        p.setClip (draft);
+        p.clipPlaying = true;
+        playFor (p, 0.6);
+        p.setClip (final); // as when the AI answers
+        const float level = playFor (p, 3 * 240.0 / 145 - 0.6); // ends with the bar, long after its only note
+        CHECK (level < 0.001f, "a note of the old clip still sounds: " << level);
+    }
+    for (const int mode : { poly, legato })
+    {
+        Processor p;
+        p.prepareToPlay (48000, 512);
+        applyPreset (p.apvts, organ);
+        set (p, voiceMode, (float) mode);
+        playFor (p, 0.6, { { 0, M::noteOn (1, 60, (juce::uint8) 100) } });
+        set (p, arpMode, arpUp);
+        const float level = playFor (p, 3, { { 100, M::noteOff (1, 60) } });
+        CHECK (level < 0.001f, "a key held while the arp came on still sounds: " << level);
+
+        // Silence costs next to nothing, and the synth wakes from it.
+        set (p, arpMode, arpOff);
+        const auto began = juce::Time::getMillisecondCounterHiRes();
+        const float silence = playFor (p, 10);
+        std::cout << "  CPU when silent: " << juce::String ((juce::Time::getMillisecondCounterHiRes() - began) / 100, 2) << "% of one core\n";
+        CHECK (silence == 0, "silence is not silent: " << silence);
+        const float awake = playFor (p, 0.6, { { 0, M::noteOn (1, 60, (juce::uint8) 100) } });
+        CHECK (awake > 0.05f, "still asleep after a note: " << awake);
+    }
+
+    // An echo that was turned down when the synth fell asleep is gone, not waiting.
+    Processor p;
+    p.prepareToPlay (48000, 512);
+    applyPreset (p.apvts, organ);
+    set (p, delayFeedback, 0.9f);
+    playFor (p, 0.6, { { 0, M::noteOn (1, 60, (juce::uint8) 100) }, { 20000, M::noteOff (1, 60) } });
+    playFor (p, 5);
+    set (p, delayMix, 1);
+    std::vector<std::pair<int, juce::MidiMessage>> wheel;
+    for (int at = 0; at < 48000; at += 256) wheel.push_back ({ at, M::controllerEvent (1, 1, 0) });
+    const float echo = playFor (p, 1, wheel);
+    CHECK (echo < 0.001f, "an old echo came back: " << echo);
 }
 
 // The AIs are played by a function here: `answers` says who delivers, `combines` whether the last step works.
@@ -381,6 +500,20 @@ static void testTeam()
                 CHECK (! reply.clip || (reply.clip->notes[0].pitch == 99) == (count > 1 && combines), "which take, " << where);
                 CHECK (reply.error.isEmpty() == (came == ais && (count == 1 || combines)), "error text, " << where);
             }
+    for (const bool same : { true, false })
+    {
+        int calls = 0;
+        juce::CriticalSection counting;
+        const auto reply = askTogether ({}, 7, [&] (Provider p, const AiRequest&) -> AiReply
+        {
+            const juce::ScopedLock l (counting);
+            ++calls;
+            Clip c;
+            c.notes = { { 0, 1, 60, 80 + (int) p }, { 4, same || p != Provider::codex ? 2.0 : 3.0, 62, 100 } };
+            return { c, {} };
+        }, [] (Provider, int) {});
+        CHECK (calls == (same ? 3 : 4) && reply.by == 7, "takes " << (same ? "alike" : "different") << ": " << calls << " requests, by " << namesOf (reply.by));
+    }
     CHECK (namesOf (1) == "Claude" && namesOf (6) == "Codex and Gemini" && namesOf (7) == "Claude, Codex and Gemini", namesOf (7));
 
     AiRequest r;
@@ -388,6 +521,283 @@ static void testTeam()
     r.takes.resize (2);
     r.takes[1].notes = { { 3, 1, 77, 90 } };
     CHECK (buildPrompt (r).contains ("TAKES: 2") && buildPrompt (r).contains (r.takes[1].toJson()), "takes missing from the prompt");
+}
+
+// A pretend gemini.cmd, the way npm installs it, first on the PATH.
+struct FakeTool
+{
+    const juce::File folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("G-Hum test " + juce::Uuid().toString()),
+                     before = juce::File::getCurrentWorkingDirectory();
+    const juce::String path = juce::SystemStats::getEnvironmentVariable ("PATH", {});
+    const juce::String answer = R"(echo {"title":"Fake","key":"E","scale":"Phrygian","bars":1,"notes":[{"step":0,"length":1,"pitch":64,"velocity":100}]})";
+
+    FakeTool()
+    {
+        folder.createDirectory();
+        _putenv_s ("PATH", (folder.getFullPathName() + ";" + path).toRawUTF8());
+    }
+    ~FakeTool()
+    {
+        before.setAsCurrentWorkingDirectory();
+        _putenv_s ("PATH", path.toRawUTF8());
+        folder.deleteRecursively();
+    }
+    void does (const juce::String& script) const { folder.getChildFile ("gemini.cmd").replaceWithText ("@echo off\r\n" + script + "\r\n"); }
+};
+
+static void testTools()
+{
+    std::cout << "starting an AI tool\n";
+    const FakeTool tool;
+    AiRequest r;
+    r.direction = "dark & \"heavy\" %PATH%";
+
+    tool.does ("more > \"%~dp0stdin.txt\"\r\n" + tool.answer);
+    auto reply = askAi (Provider::gemini, r, {});
+    CHECK (reply.clip && reply.clip->title == "Fake", "no answer: " << reply.error);
+    CHECK (tool.folder.getChildFile ("stdin.txt").loadFileAsString().contains (r.direction), "the prompt changed on its way");
+
+    // Windows looks for "cmd.exe" in the DAW's current folder before its own.
+    juce::File::getSpecialLocation (juce::File::windowsSystemDirectory).getChildFile ("whoami.exe").copyFileTo (tool.folder.getChildFile ("cmd.exe"));
+    tool.folder.setAsCurrentWorkingDirectory();
+    _putenv_s ("NoDefaultCurrentDirectoryInExePath", "");
+    reply = askAi (Provider::gemini, r, {});
+    CHECK (reply.clip, "ran a cmd.exe from the current folder: " << reply.error);
+
+    tool.does ("echo Please sign in first. 1>&2\r\nexit /b 41");
+    reply = askAi (Provider::gemini, r, {});
+    CHECK (reply.error == "Gemini failed: Please sign in first.", "error text: " << reply.error);
+
+    tool.does ("ping -n 20 127.0.0.1 >nul");
+    const auto began = juce::Time::getMillisecondCounter();
+    reply = askAi (Provider::gemini, r, [began] { return juce::Time::getMillisecondCounter() - began > 300; });
+    CHECK (! reply.clip && juce::Time::getMillisecondCounter() - began < 4000, "stopping took too long");
+
+    Processor p;
+    auto s = p.hum.settings();
+    s.ais = only (Provider::gemini);
+    p.hum.setSettings (s);
+    const auto ask = [&]
+    {
+        p.hum.transcribe (sing (motif, {}), 48000, 0.5, false, 145);
+        while (p.hum.state() == HumState::analysing) juce::Thread::sleep (5);
+        CHECK (p.hum.state() == HumState::asking, "not asking: " << p.hum.status());
+    };
+    ask();
+    p.hum.cancel();
+    CHECK (p.hum.state() == HumState::idle && p.hum.status() == "Cancelled.", "status after Cancel: " << p.hum.status());
+
+    // Loading a project while the AI is still thinking.
+    tool.does ("ping -n 2 127.0.0.1 >nul\r\n" + tool.answer);
+    Processor other;
+    Clip saved;
+    saved.title = "Saved";
+    saved.notes = { { 0, 4, 50, 100 } };
+    other.setClip (saved);
+    juce::MemoryBlock state;
+    other.getStateInformation (state);
+    ask();
+    p.setStateInformation (state.getData(), (int) state.getSize());
+    p.hum.waitUntilDone (20000);
+    CHECK (p.clip().title == "Saved", "the late answer replaced the loaded clip with " << p.clip().title);
+}
+
+// A microphone made of code. Only its second input hears anything, and it hears late.
+struct FakeMicrophone : juce::AudioIODevice
+{
+    static constexpr int block = 480, latency = 7200; // 150 ms
+    juce::AudioIODeviceCallback* listener = nullptr;
+    bool opened = false;
+
+    FakeMicrophone() : AudioIODevice ("Desk mic", "Fake") {}
+    juce::StringArray getOutputChannelNames() override { return {}; }
+    juce::StringArray getInputChannelNames() override { return { "1", "2" }; }
+    juce::Array<double> getAvailableSampleRates() override { return { 48000.0 }; }
+    juce::Array<int> getAvailableBufferSizes() override { return { block }; }
+    int getDefaultBufferSize() override { return block; }
+    juce::String open (const juce::BigInteger& in, const juce::BigInteger&, double, int) override { inputs = in; opened = true; return {}; }
+    void close() override { stop(); opened = false; }
+    bool isOpen() override { return opened; }
+    void start (juce::AudioIODeviceCallback* c) override { listener = c; if (c != nullptr) c->audioDeviceAboutToStart (this); }
+    void stop() override { if (auto* c = std::exchange (listener, nullptr)) c->audioDeviceStopped(); }
+    bool isPlaying() override { return listener != nullptr; }
+    juce::String getLastError() override { return {}; }
+    int getCurrentBufferSizeSamples() override { return block; }
+    double getCurrentSampleRate() override { return 48000; }
+    int getCurrentBitDepth() override { return 32; }
+    juce::BigInteger getActiveOutputChannels() const override { return {}; }
+    juce::BigInteger getActiveInputChannels() const override { return inputs; }
+    int getOutputLatencyInSamples() override { return 0; }
+    int getInputLatencyInSamples() override { return latency; }
+
+    void hear (const float* samples)
+    {
+        const float nothing[block] {};
+        const float* channels[] { nothing, samples };
+        if (listener != nullptr)
+            listener->audioDeviceIOCallbackWithContext (channels, juce::jmin (2, inputs.countNumberOfSetBits()), nullptr, 0, block, {});
+    }
+
+private:
+    juce::BigInteger inputs;
+};
+
+struct FakeMicrophones : juce::AudioDeviceManager
+{
+    struct Type : juce::AudioIODeviceType
+    {
+        Type() : AudioIODeviceType ("Fake") {}
+        void scanForDevices() override {}
+        juce::StringArray getDeviceNames (bool input) const override { return input ? juce::StringArray { "Desk mic" } : juce::StringArray(); }
+        int getDefaultDeviceIndex (bool input) const override { return input ? 0 : -1; }
+        int getIndexOfDevice (juce::AudioIODevice* d, bool input) const override { return d != nullptr && input ? 0 : -1; }
+        bool hasSeparateInputsAndOutputs() const override { return true; }
+        juce::AudioIODevice* createDevice (const juce::String&, const juce::String&) override { return new FakeMicrophone(); }
+    };
+    void createAudioDeviceTypes (juce::OwnedArray<juce::AudioIODeviceType>& types) override { types.add (new Type()); }
+};
+
+namespace ghum
+{
+struct HumTester
+{
+    static void plugIn (HumSession& h) { h.devices = std::make_unique<FakeMicrophones>(); }
+    static FakeMicrophone* microphone (HumSession& h) { return dynamic_cast<FakeMicrophone*> (h.devices->getCurrentAudioDevice()); }
+    static void waitLonger (HumSession& h, double ms) { h.beatZeroMs = h.beatZeroMs - ms; }
+};
+}
+
+struct FakeSong : juce::AudioPlayHead
+{
+    double beat = 0;
+    juce::Optional<PositionInfo> getPosition() const override
+    {
+        PositionInfo info;
+        info.setBpm (145.0);
+        info.setPpqPosition (beat);
+        info.setIsPlaying (true);
+        return info;
+    }
+};
+
+// The whole way round, in real time: the plugin gives the beat, someone hums on it, the notes must land on it.
+static void testMicrophone()
+{
+    std::cout << "count-in, microphone and beat\n";
+    for (const bool song : { false, true })
+    {
+        Processor p;
+        p.prepareToPlay (48000, FakeMicrophone::block);
+        HumTester::plugIn (p.hum);
+        auto s = p.hum.settings();
+        s.ais = 0;
+        s.mic = "Desk mic";
+        p.hum.setSettings (s);
+        FakeSong playhead;
+        playhead.beat = 3.2; // the next bar is too close, so recording starts at beat 8
+        if (song) p.setPlayHead (&playhead);
+        p.hum.startListening();
+        CHECK (p.hum.isListening(), "not listening: " << p.hum.status());
+        if (! p.hum.isListening()) return;
+
+        constexpr double samplesPerBeat = 48000 * 60 / 145.0;
+        const int length = (int) (samplesPerBeat * (song ? 12 - 3.2 : 8)) + 4000;
+        std::vector<float> room ((size_t) (length + 48000)); // what the microphone's membrane feels, sample by sample
+        const auto hum = [&room] (int from)
+        {
+            for (int i = 0; i < 9000; ++i)
+                for (int h = 1; h < 5; ++h)
+                    room[(size_t) (from + i)] += 0.1f / (float) h * (float) std::sin (juce::MathConstants<double>::twoPi * 220 * h * i / 48000);
+        };
+        if (song)
+            for (int beat = 8; beat < 12; ++beat) hum ((int) ((beat - 3.2) * samplesPerBeat));
+
+        const double began = juce::Time::getMillisecondCounterHiRes();
+        int lastClick = -48000;
+        for (int at = 0; at < length; at += FakeMicrophone::block)
+        {
+            while (juce::Time::getMillisecondCounterHiRes() < began + at / 48.0) std::this_thread::yield();
+            juce::AudioBuffer<float> out (2, FakeMicrophone::block);
+            juce::MidiBuffer midi;
+            p.processBlock (out, midi);
+            playhead.beat += FakeMicrophone::block / samplesPerBeat;
+            for (int i = 0; i < FakeMicrophone::block && ! song; ++i)
+                if (std::abs (out.getSample (0, i)) > 0.1f && at + i - lastClick > 9600)
+                    hum (lastClick = at + i);
+            float late[FakeMicrophone::block] {};
+            for (int i = 0; i < FakeMicrophone::block; ++i)
+                if (at + i >= FakeMicrophone::latency) late[i] = room[(size_t) (at + i - FakeMicrophone::latency)];
+            HumTester::microphone (p.hum)->hear (late);
+        }
+        p.hum.finishListening();
+        p.hum.waitUntilDone (20000);
+        const auto notes = p.clip().notes;
+        bool onBeat = notes.size() == 4;
+        for (size_t i = 0; i < notes.size() && onBeat; ++i) onBeat = notes[i].step == 4.0 * (double) i && notes[i].pitch == 57;
+        CHECK (onBeat, (song ? "with a song: " : "with the click: ") << show (notes) << " " << p.hum.status());
+
+        // It stops by itself when the clip is full.
+        p.setPlayHead (nullptr);
+        p.hum.startListening();
+        juce::AudioBuffer<float> out (2, FakeMicrophone::block);
+        juce::MidiBuffer midi;
+        p.processBlock (out, midi);
+        HumTester::waitLonger (p.hum, 20000);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (250);
+        CHECK (p.hum.isListening(), "stopped before the clip was full");
+        HumTester::waitLonger (p.hum, 9000);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (250);
+        CHECK (! p.hum.isListening(), "still recording after 16 bars");
+
+        s.mic = "Unplugged";
+        p.hum.setSettings (s);
+        p.hum.startListening();
+        CHECK (! p.hum.isListening() && p.hum.status().startsWith ("Unplugged isn't connected"), "recorded from another microphone: " << p.hum.status());
+    }
+}
+
+// Delay the plugin can't know about: one press per 1/16, once.
+static void testNudge()
+{
+    std::cout << "late hums\n";
+    for (const auto [latency, presses] : { std::pair (35.0, 0), std::pair (80.0, 1), std::pair (200.0, 2) })
+    {
+        Singer late;
+        late.latencyMs = latency;
+        const auto audio = sing (motif, late);
+        Processor p;
+        auto s = p.hum.settings();
+        s.ais = 0;
+        p.hum.setSettings (s);
+        const auto right = [&]
+        {
+            const auto c = p.clip();
+            if (c.bars != 2 || c.notes.size() != motif.size()) return false;
+            for (size_t i = 0; i < motif.size(); ++i) if (c.notes[i].step != motif[i].step) return false;
+            for (const auto& f : p.hum.traceInSteps()) if (f.pitch >= 0) return std::abs (f.time) < 1; // the drawn voice starts with the first note
+            return false;
+        };
+        const auto take = [&] { p.hum.transcribe (audio, 48000, 0.5, false, 145); p.hum.waitUntilDone (20000); };
+        take();
+        for (int i = 0; i < presses; ++i)
+        {
+            CHECK (! right(), latency << " ms is right after " << i << " presses");
+            p.nudge (-1);
+        }
+        CHECK (right(), latency << " ms after nudging: " << show (p.clip().notes) << p.clip().bars << " bars");
+        take();
+        CHECK (right(), latency << " ms, second take: " << show (p.clip().notes));
+
+        juce::MemoryBlock state;
+        p.getStateInformation (state);
+        Processor q;
+        q.setStateInformation (state.getData(), (int) state.getSize());
+        CHECK (std::abs (q.hum.settings().delay - presses * 15 / 145.0) < 1.0e-6, "delay after reload: " << q.hum.settings().delay);
+    }
+    Clip c;
+    c.notes = { { 0, 1, 60, 100 }, { 15, 1, 62, 100 } };
+    CHECK (show (moved (c, -1).notes) == "D4@14/1 C4@15/1 " && show (moved (c, 1).notes) == "D4@0/1 C4@1/1 ", "round the loop: " << show (moved (c, -1).notes));
+    CHECK (show (moved (moved (c, -1), 1).notes) == show (c.notes), "there and back");
 }
 
 static void testSession()
@@ -441,6 +851,15 @@ static void testSession()
     }
     q.setStateInformation ("garbage", 7);
     CHECK (q.clip().notes.size() == motif.size(), "garbage state changed the clip");
+
+    std::vector<Sung> line;
+    for (int i = 0; i < 96; ++i) line.push_back ({ i * 4.0, 3, 60 + i % 5 });
+    p.hum.transcribe (sing (line, {}), 48000, 0.5, false, 145);
+    p.hum.waitUntilDone (20000);
+    CHECK (p.clip().bars == 16 && p.hum.status().contains ("Stopped at 16 bars"), "a hum longer than a clip: " << p.hum.status());
+    p.hum.transcribe (sing (motif, {}), 48000, 0.5, false, 145);
+    p.hum.waitUntilDone (20000);
+    CHECK (! p.hum.status().contains ("Stopped"), p.hum.status());
 
     p.hum.transcribe (std::vector<float> (48000, 0.0f), 48000, 0, false, 145);
     p.hum.waitUntilDone (20000);
@@ -515,6 +934,20 @@ static void ui (const juce::File& folder)
     screenshot (*editor, folder.getChildFile ("together.png"));
     editor->setSize (840, 576);
     screenshot (*editor, folder.getChildFile ("small.png"));
+
+    // The longest texts have to be readable in the smallest window.
+    s.ais = 0;
+    p.hum.setSettings (s);
+    std::vector<Sung> line;
+    for (int i = 0; i < 80; ++i) line.push_back ({ i * 4.0, 3, 60 + i % 5 });
+    p.hum.transcribe (sing (line, {}), 48000, 0.5, false, 145);
+    p.hum.waitUntilDone (20000);
+    p.hum.sendChangeMessage();
+    screenshot (*editor, folder.getChildFile ("full.png"));
+    s.mic = "Microphone (Unplugged USB Audio)";
+    p.hum.setSettings (s);
+    p.hum.startListening();
+    screenshot (*editor, folder.getChildFile ("unplugged.png"));
 }
 
 static void wav (const juce::File& folder)
@@ -654,9 +1087,13 @@ int main (int argc, char* argv[])
         testHum();
         testReplies();
         testTeam();
+        testTools();
         testSynth();
         testTiming();
+        testHangingNotes();
         testSession();
+        testNudge();
+        testMicrophone();
     }
     std::cout << (failures == 0 ? "\nAll passed\n" : "\n" + juce::String (failures) + " checks failed\n");
     return failures == 0 ? 0 : 1;

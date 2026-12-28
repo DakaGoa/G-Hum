@@ -36,6 +36,7 @@ public:
     void loadPreset (int index);
     Clip clip() const;
     void setClip (Clip); // any thread
+    void nudge (int steps); // moves the clip, for a hum that landed early or late
 
     juce::AudioProcessorValueTreeState apvts;
     juce::MidiKeyboardState keyboard;
@@ -58,12 +59,13 @@ private:
     Decimator decimators[2];
     juce::AudioBuffer<float> oversampled;
     juce::MidiBuffer incoming, notes;
-    double sampleRate = 44100, freeBeat = 0, expectedBeat = -1;
+    double sampleRate = 44100, freeBeat = 0, expectedBeat = -1, quietSamples = 0;
     int factor = 2, preparedBlock = 0;
     bool wasPlayingClip = false;
 
     mutable juce::SpinLock clipLock;
     Clip currentClip;
+    bool clipReplaced = false;
 
     float clickPhase = 0, clickLevel = 0, clickHz = 0;
     double clickOrigin = 0;

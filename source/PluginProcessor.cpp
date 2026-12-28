@@ -33,6 +33,7 @@ void Processor::prepareToPlay (double rate, int maxBlock)
     arp.reset();
     for (auto& d : decimators) d.reset();
     expectedBeat = -1;
+    quietSamples = 0;
 }
 
 void Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -94,6 +95,8 @@ void Processor::processChunk (juce::AudioBuffer<float>& buffer, int start, int n
         const juce::SpinLock::ScopedTryLockType l (clipLock);
         if (l.isLocked())
         {
+            if (std::exchange (clipReplaced, false))
+                player.flush (incoming, 0); // the new clip doesn't know when the old notes end
             player.process (&currentClip, wasPlayingClip, span, n, incoming);
             clipStep = wasPlayingClip ? std::fmod (span.start, currentClip.bars * 4.0) * 4 : -1.0;
         }
@@ -105,6 +108,13 @@ void Processor::processChunk (juce::AudioBuffer<float>& buffer, int start, int n
 
     notes.clear();
     arp.process (incoming, notes, span, n, hostPlaying, patch);
+
+    // Asleep: no voice for longer than the longest echo, and the effects have died away.
+    if (quietSamples > 2 * sampleRate && notes.isEmpty())
+    {
+        addClick (buffer, start, n, span);
+        return;
+    }
 
     oversampled.clear();
     auto* left = oversampled.getWritePointer (0);
@@ -147,6 +157,9 @@ void Processor::processChunk (juce::AudioBuffer<float>& buffer, int start, int n
     float* channels[] { buffer.getWritePointer (0, start), buffer.getWritePointer (1, start) };
     juce::AudioBuffer<float> piece (channels, 2, n);
     fx.process (piece, n, patch, bpm);
+    quietSamples = synth.active() || piece.getMagnitude (0, n) > 1.0e-5f ? 0 : quietSamples + n;
+    if (quietSamples > 2 * sampleRate)
+        fx.reset(); // an echo hidden by its mix knob must not come back after the sleep
     addClick (buffer, start, n, span);
 }
 
@@ -217,6 +230,13 @@ void Processor::setClip (Clip c)
 {
     const juce::SpinLock::ScopedLockType l (clipLock);
     std::swap (currentClip, c); // the old notes are freed after the lock, not under it
+    clipReplaced = true;
+}
+
+void Processor::nudge (int steps)
+{
+    setClip (moved (clip(), steps));
+    hum.nudge (steps);
 }
 
 void Processor::getStateInformation (juce::MemoryBlock& block)
@@ -232,6 +252,7 @@ void Processor::getStateInformation (juce::MemoryBlock& block)
     h.setProperty ("scale", s.scale, nullptr);
     h.setProperty ("mic", s.mic, nullptr);
     h.setProperty ("click", s.click, nullptr);
+    h.setProperty ("delay", s.delay, nullptr);
     if (const auto c = clip(); ! c.notes.empty())
         h.setProperty ("clip", c.toJson(), nullptr);
     state.removeChild (state.getChildWithName ("HUM"), nullptr);
@@ -250,6 +271,7 @@ void Processor::setStateInformation (const void* data, int size)
     presetIndex = juce::jlimit (0, (int) presets().size() - 1, (int) state["preset"]);
     if (const auto h = state.getChildWithName ("HUM"); h.isValid())
     {
+        hum.cancel(); // a late answer must not replace the clip loaded here
         HumSettings s;
         // The first build saved one "provider": 0 to 2, or 3 for off.
         s.ais = (h.hasProperty ("ais") ? (int) h["ais"] : 1 << juce::jlimit (0, 3, (int) h["provider"])) & 7;
@@ -259,6 +281,7 @@ void Processor::setStateInformation (const void* data, int size)
         s.scale = juce::jlimit (-1, (int) scales().size(), (int) h["scale"]);
         s.mic = h["mic"].toString();
         s.click = h["click"];
+        s.delay = juce::jlimit (0.0, 0.5, (double) h["delay"]);
         hum.setSettings (s);
         setClip (parseClip (h["clip"].toString()).value_or (Clip {}));
         state.removeChild (h, nullptr);

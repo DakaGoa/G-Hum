@@ -324,6 +324,8 @@ public:
 
     void reset() { for (auto& v : voices) v.kill(); stackSize = 0; pedal = false; mod = {}; }
 
+    bool active() const { return std::any_of (voices.begin(), voices.end(), [] (auto& v) { return v.active(); }); }
+
     void handle (const juce::MidiMessage& m, const Patch& p)
     {
         const int mode = p.choice (voiceMode);

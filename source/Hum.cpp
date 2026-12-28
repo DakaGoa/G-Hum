@@ -1,8 +1,10 @@
 #include "Hum.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <utility>
 
 namespace ghum
 {
@@ -26,6 +28,7 @@ const std::vector<Scale>& scales()
 static constexpr double trackRate = 16000;
 static constexpr int hop = 160, window = 640, maxLag = 246, minLag = 16; // 10 ms, 40 ms, 65 Hz, 1 kHz
 static constexpr int frameLength = window + maxLag + 1;
+static constexpr float quietest = -80; // dB. Many microphones record a hum below -60; noise is told apart by its pitch
 
 static std::vector<float> toTrackRate (const float* in, int n, double sampleRate)
 {
@@ -110,7 +113,7 @@ float livePitch (const float* samples, int numSamples, double sampleRate)
         return -1;
     const auto x = toTrackRate (samples + numSamples - needed, needed, sampleRate);
     const float* frame = x.data() + x.size() - frameLength;
-    if (levelDb (frame, window) < -55)
+    if (levelDb (frame, window) < quietest)
         return -1;
     const auto c = yin (frame);
     return c.empty() || c.front().cost > 0.35f ? -1.0f : c.front().pitch;
@@ -134,7 +137,7 @@ static std::vector<TraceFrame> track (const std::vector<float>& x, const std::fu
 
     std::sort (levels.begin(), levels.end());
     const float loud = levels[(size_t) ((float) (levels.size() - 1) * 0.95f)];
-    const float gate = juce::jmax (-58.0f, loud - 34);
+    const float gate = juce::jmax (quietest, loud - 34);
 
     // Viterbi. State 0 is "unvoiced", the others are this frame's candidates.
     constexpr float unvoicedCost = 0.38f, voicingChange = 0.15f;
@@ -223,7 +226,7 @@ static float tuningOffset (const std::vector<TraceFrame>& trace)
 
 struct Segment { int begin, end; }; // frames
 
-// Splits one voiced run into stable notes. Changing note costs as much as four frames
+// Splits one voiced run into stable notes. Changing note costs as much as five frames
 // of being a semitone off, so vibrato and scoops do not create extra notes.
 static std::vector<Segment> splitByPitch (const std::vector<float>& pitch, int first)
 {
@@ -236,7 +239,7 @@ static std::vector<Segment> splitByPitch (const std::vector<float>& pitch, int f
     for (int f = 0; f < n; ++f)
     {
         const auto cheapest = (int) (std::min_element (score.begin(), score.end()) - score.begin());
-        const float jump = score[(size_t) cheapest] + 4;
+        const float jump = score[(size_t) cheapest] + 5;
         for (int s = 0; s < count; ++s)
         {
             const bool stay = score[(size_t) s] <= jump;
@@ -273,15 +276,38 @@ static std::vector<Segment> splitByPitch (const std::vector<float>& pitch, int f
     return out;
 }
 
-// "Da da da" on one pitch: split where the level dips and comes back.
-static void splitByLevel (const Segment& segment, const std::vector<TraceFrame>& trace, std::vector<Segment>& out)
+// Level per frame through a 25 ms window: short enough to see the lips close between two notes.
+// The median of three neighbours takes out clicks.
+static std::vector<float> fineLevels (const std::vector<float>& x, int frames)
 {
-    constexpr int reach = 12, edge = 6;
-    constexpr float dip = 5;
+    constexpr int width = 400;
+    std::array<float, width> shape;
+    for (int i = 0; i < width; ++i)
+        shape[(size_t) i] = 1 - std::cos (juce::MathConstants<float>::twoPi * ((float) i + 0.5f) / width);
+
+    std::vector<float> raw ((size_t) frames), out;
+    for (int f = 0; f < frames; ++f)
+    {
+        const float* from = x.data() + f * hop + (window - width) / 2;
+        float sum = 0;
+        for (int i = 0; i < width; ++i) sum += from[i] * from[i] * shape[(size_t) i];
+        raw[(size_t) f] = juce::Decibels::gainToDecibels (std::sqrt (sum / width), -100.0f);
+    }
+    out = raw;
+    for (size_t f = 1; f + 1 < raw.size(); ++f)
+        out[f] = juce::jmax (juce::jmin (raw[f - 1], raw[f]), juce::jmin (juce::jmax (raw[f - 1], raw[f]), raw[f + 1]));
+    return out;
+}
+
+// "Da da da" on one pitch: split where the level dips and comes back.
+static void splitByLevel (const Segment& segment, const std::vector<float>& level, std::vector<Segment>& out)
+{
+    constexpr int reach = 9, edge = 6;
+    constexpr float dip = 3.2f; // vibrato moves the level too, but less
     int begin = segment.begin;
     for (int f = segment.begin + edge; f < segment.end - edge; ++f)
     {
-        const auto db = [&] (int i) { return trace[(size_t) i].db; };
+        const auto db = [&] (int i) { return level[(size_t) i]; };
         const int from = juce::jmax (begin, f - reach), to = juce::jmin (segment.end - 1, f + reach);
         float left = -200, right = -200, lowest = 200;
         for (int i = from; i <= f; ++i) { left = juce::jmax (left, db (i)); lowest = juce::jmin (lowest, db (i)); }
@@ -301,7 +327,8 @@ HumAnalysis analyseHum (const float* samples, int numSamples, double sampleRate,
     if (numSamples < sampleRate * 0.1)
         return result;
 
-    result.trace = track (toTrackRate (samples, numSamples, sampleRate), shouldStop);
+    const auto x = toTrackRate (samples, numSamples, sampleRate);
+    result.trace = track (x, shouldStop);
     auto& trace = result.trace;
 
     const float tuning = tuningOffset (trace);
@@ -314,6 +341,7 @@ HumAnalysis analyseHum (const float* samples, int numSamples, double sampleRate,
 
     std::vector<Segment> segments;
     const int frames = (int) trace.size();
+    const auto level = fineLevels (x, frames);
     for (int f = 0; f < frames;)
     {
         if (trace[(size_t) f].pitch < 0) { ++f; continue; }
@@ -327,8 +355,14 @@ HumAnalysis analyseHum (const float* samples, int numSamples, double sampleRate,
             else                              { ++gap; pitch.push_back (pitch.back()); }
         }
         pitch.resize ((size_t) (end - f));
+        // Too short to be sung, or dying away at once: the metronome from a speaker.
+        if (end - f < 7 || (end - f < 12 && level[(size_t) f] - level[(size_t) end - 1] > 20))
+        {
+            f = end;
+            continue;
+        }
         for (const auto& s : splitByPitch (pitch, f))
-            splitByLevel (s, trace, segments);
+            splitByLevel (s, level, segments);
         f = end;
     }
 
@@ -353,8 +387,16 @@ HumAnalysis analyseHum (const float* samples, int numSamples, double sampleRate,
         result.notes.push_back ({ start, stop - start, middle[middle.size() / 2], db });
         loudest = juce::jmax (loudest, db);
     }
+    float drift = 0; // singers slide off their starting pitch: follow slowly
+    for (auto& note : result.notes)
+    {
+        note.pitch -= drift;
+        const float change = 0.1f * (note.pitch - std::round (note.pitch));
+        note.pitch -= change;
+        drift += change;
+    }
     for (auto& note : result.notes) // velocity held decibels until the loudest note was known
-        note.velocity = juce::jlimit (0.0f, 1.0f, juce::jmap (note.velocity - loudest, -18.0f, 0.0f, 0.5f, 0.95f));
+        note.velocity = juce::jlimit (0.3f, 1.0f, juce::jmap (note.velocity - loudest, -18.0f, 0.0f, 0.5f, 0.95f));
     return result;
 }
 
@@ -406,17 +448,19 @@ Quantised quantise (const std::vector<RawNote>& raw, const QuantiseOptions& o)
     }
     else
     {
-        // Mic latency and a lazy singer shift everything by the same amount: find it.
+        // What is left of the delay, and a lazy singer, shift everything by the same amount: find it.
+        // Only half a step either way can be told apart from the rhythm itself.
+        const double known = o.delay * stepsPerSecond;
         double best = std::numeric_limits<double>::max();
         for (double offset = -0.5; offset <= 0.501; offset += 0.05)
         {
             double cost = 0.05 * offset * offset * (double) raw.size();
             for (const auto& n : raw)
             {
-                const double x = n.start * stepsPerSecond - offset;
+                const double x = n.start * stepsPerSecond - known - offset;
                 cost += juce::square (x - std::round (x));
             }
-            if (cost < best) { best = cost; result.offsetSteps = offset; }
+            if (cost < best) { best = cost; result.offsetSteps = known + offset; }
         }
     }
 
@@ -426,12 +470,21 @@ Quantised quantise (const std::vector<RawNote>& raw, const QuantiseOptions& o)
     clip.root = root;
     clip.scale = snap ? scale : -1;
 
+    double lastStart = -1;
     for (const auto& n : raw)
     {
         const double start = n.start * stepsPerSecond - result.offsetSteps;
         if (start < -0.75)
             continue; // hummed over the count-in
-        const double step = juce::jmax (0.0, std::round (start));
+        double step = juce::jmax (0.0, std::round (start));
+        // Two quick notes rounded to one step: move the one that is nearer to a free neighbour.
+        if (! clip.notes.empty() && clip.notes.back().step >= step && start - lastStart > 0.4)
+        {
+            auto& last = clip.notes.back();
+            const bool roomBefore = last.step == step && step > 0 && (clip.notes.size() < 2 || clip.notes[clip.notes.size() - 2].step < step - 1);
+            if (roomBefore && lastStart - (step - 1) < step + 1 - start) --last.step;
+            else if (last.step + 1 - start < 1.2)                        step = last.step + 1;
+        }
 
         int pitch = (int) std::lround (n.pitch);
         if (snap)
@@ -452,6 +505,7 @@ Quantised quantise (const std::vector<RawNote>& raw, const QuantiseOptions& o)
             continue;
         }
         clip.notes.push_back (note);
+        lastStart = start;
     }
 
     // One voice: a note ends where the next begins.
@@ -467,6 +521,19 @@ Quantised quantise (const std::vector<RawNote>& raw, const QuantiseOptions& o)
     std::erase_if (clip.notes, [&] (const Note& n) { return n.step >= clip.bars * 16; });
     clip.title = "Hum";
     return result;
+}
+
+Clip moved (Clip clip, int steps)
+{
+    const double loop = clip.bars * 16.0;
+    const auto end = [&clip] { double e = 0; for (const auto& n : clip.notes) e = juce::jmax (e, n.step + n.length); return e; };
+    const double before = end();
+    for (auto& n : clip.notes)
+        n.step = std::fmod (n.step + steps + loop, loop);
+    std::stable_sort (clip.notes.begin(), clip.notes.end(), [] (auto& a, auto& b) { return a.step < b.step; });
+    if (clip.bars % 2 == 0 && before > loop / 2 && end() <= loop / 2)
+        clip.bars /= 2; // a late hum spilled into the next bar and doubled the loop: give that back
+    return clip;
 }
 
 //==============================================================================
@@ -579,6 +646,13 @@ std::optional<Clip> parseClip (const juce::String& reply)
             continue;
 
         std::stable_sort (clip.notes.begin(), clip.notes.end(), [] (auto& a, auto& b) { return a.step < b.step; });
+        // One "off" ends every note on its pitch, so a note stops where the next one on that pitch starts.
+        std::array<Note*, 128> last {};
+        for (auto& n : clip.notes)
+            if (auto* previous = std::exchange (last[(size_t) n.pitch], &n))
+                previous->length = juce::jmin (previous->length, n.step - previous->step);
+        std::erase_if (clip.notes, [] (const Note& n) { return n.length <= 0; });
+
         const int needed = (int) std::ceil (end / 16);
         clip.bars = juce::jlimit (needed, maxBars, juce::jmax (needed, juce::roundToInt (juce::jlimit (1.0, (double) maxBars, number (json["bars"])))));
         return clip;

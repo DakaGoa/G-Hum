@@ -48,6 +48,7 @@ struct QuantiseOptions
     bool anchorToFirstNote = false; // no beat was given, so the first note defines step 0
     int root = -1;                  // -1 = detect
     int scale = -1;                 // -1 = detect, scales().size() = do not snap
+    double delay = 0;               // seconds the recording is known to run behind the beat
 };
 
 struct Quantised
@@ -57,6 +58,9 @@ struct Quantised
 };
 
 Quantised quantise (const std::vector<RawNote>&, const QuantiseOptions&);
+
+// Shifts a clip in time. What leaves one end of the loop comes back in at the other.
+Clip moved (Clip, int steps);
 
 // Reads a clip out of a model's reply. Everything out of range is dropped or clamped.
 std::optional<Clip> parseClip (const juce::String& reply);

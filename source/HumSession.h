@@ -13,6 +13,7 @@ struct HumSettings
     int root = -1, scale = -1; // see QuantiseOptions
     juce::String mic;          // empty = system default
     bool click = true;
+    double delay = 0;          // see QuantiseOptions; nudge() finds it
 };
 
 enum class HumState { idle, countIn, recording, analysing, asking };
@@ -35,6 +36,7 @@ public:
     void cancel();
     void askAgain(); // same recording, current settings
     bool canAskAgain() const;
+    void nudge (int steps); // the clip was moved: move the trace along and allow for the delay next time
 
     // For tests and for anything that already has audio.
     void transcribe (std::vector<float> audio, double sampleRate, double zeroSeconds, bool anchorToFirstNote, double bpm);
@@ -63,6 +65,7 @@ public:
     }
 
 private:
+    friend struct HumTester; // tests/Tests.cpp plugs in a pretend microphone
     static constexpr double maxSeconds = 60;
 
     std::function<void (Clip)> onClip;
@@ -75,6 +78,7 @@ private:
     std::atomic<HumState> working { HumState::idle };
     std::vector<float> capture;
     double captureRate = 48000;
+    int captureLatency = 0; // samples, as Windows reports it
 
     // The job for the worker thread; only touched while it is stopped.
     std::vector<float> audio;

@@ -75,8 +75,14 @@ public:
                 out.addEvent (item.getMessage(), item.samplePosition);
             }
             lastStep = -1;
+            direct = true;
             return;
         }
+
+        if (std::exchange (direct, false)) // keys held until now sound on their own, and their note-offs end here
+            out.addEvent (juce::MidiMessage::allNotesOff (1), 0);
+        if (hostPlaying)
+            origin = 0;
 
         const double length = arpBeats (p.choice (arpRate));
         if (span.jumped)
@@ -97,8 +103,8 @@ public:
                 {
                     index = 0;
                     lastStep = -1;
-                    // Without a running host the pattern starts with the first key.
-                    origin = hostPlaying ? 0 : beat;
+                    if (! hostPlaying)
+                        origin = beat; // the pattern starts with the first key
                 }
             }
 
@@ -139,6 +145,7 @@ public:
 private:
     std::array<std::pair<int, int>, 16> held {}; // note, velocity in the order played
     int numHeld = 0, current = -1, index = 0;
+    bool direct = false; // the arp was off, so keys went straight to the synth
     juce::int64 lastStep = -1;
     double offBeat = 0, origin = 0;
     Random random;

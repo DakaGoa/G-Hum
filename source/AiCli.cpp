@@ -1,4 +1,5 @@
 #include "AiCli.h"
+#include <algorithm>
 #include <future>
 
 #if ! JUCE_WINDOWS
@@ -63,7 +64,8 @@ static juce::String styleRules (Style style)
         case Style::asHummed:
             return "TASK: Transcribe the melody the singer meant.\n"
                    "- Keep the singer's notes, order and phrasing. Do not add ornaments, harmony or extra notes.\n"
-                   "- Fix what humming gets wrong: rushed or late onsets, notes a semitone off, an octave slip, one long note split in two, or two notes merged.\n"
+                   "- Fix what humming gets wrong: rushed or late onsets, notes a semitone off, an octave slip.\n"
+                   "- Keep every measured note of half a step or longer. Repeated notes on one pitch were sung separately, so do not merge them.\n"
                    "- Repeated figures were meant to be the same: make their rhythm and pitches agree.\n"
                    "- Keep the draft's bar count unless it is clearly wrong.\n";
         case Style::goaLead:
@@ -264,7 +266,7 @@ static juce::String commandFor (Provider p, const juce::File& tool, const juce::
     }
 
     if (tool.hasFileExtension ("cmd")) // npm installs a batch file, which only cmd.exe can start
-        command = "cmd.exe /d /s /c \"" + command + "\"";
+        command = quoted (juce::File::getSpecialLocation (juce::File::windowsSystemDirectory).getChildFile ("cmd.exe")) + " /d /s /c \"" + command + "\"";
     return command;
 }
 
@@ -326,19 +328,23 @@ TeamReply askTogether (AiRequest request, int ais, const std::function<AiReply (
     if (takes.empty())
         return { {}, 0, problems.joinIntoString (" ") };
 
-    if (takes.size() > 1)
+    int by = 0;
+    for (auto p : authors) by |= only (p);
+    const auto sameNotes = [&] (const Clip& c)
     {
-        onCombining (authors[0], (int) takes.size());
-        request.takes = takes; // everyone has finished reading it
-        if (auto reply = ask (authors[0], request); reply.clip)
-        {
-            int by = 0;
-            for (auto p : authors) by |= only (p);
-            return { std::move (reply.clip), by, problems.joinIntoString (" ") };
-        }
-        else
-            problems.add ("The takes couldn't be combined. " + reply.error);
-    }
+        return c.bars == takes[0].bars
+            && std::equal (c.notes.begin(), c.notes.end(), takes[0].notes.begin(), takes[0].notes.end(),
+                           [] (auto& a, auto& b) { return a.step == b.step && a.length == b.length && a.pitch == b.pitch; });
+    };
+    if (std::all_of (takes.begin(), takes.end(), sameNotes)) // one take, or nothing to combine
+        return { std::move (takes[0]), by, problems.joinIntoString (" ") };
+
+    onCombining (authors[0], (int) takes.size());
+    request.takes = takes; // everyone has finished reading it
+    auto combined = ask (authors[0], request);
+    if (combined.clip)
+        return { std::move (combined.clip), by, problems.joinIntoString (" ") };
+    problems.add ("The takes couldn't be combined. " + combined.error);
     return { std::move (takes[0]), only (authors[0]), problems.joinIntoString (" ") };
 }
 }

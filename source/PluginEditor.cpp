@@ -764,10 +764,10 @@ private:
 
     HumRoll roll;
     HumButton humButton;
-    juce::TextButton micButton { "Microphone" }, playButton { "Play" }, saveButton { "Save MIDI..." }, againButton;
+    juce::TextButton micButton { "Microphone" }, playButton { "Play" }, saveButton { "Save MIDI..." }, againButton, earlierButton { "Earlier" }, laterButton { "Later" };
     juce::ToggleButton clickButton { "Click and count-in" };
     DragMidi dragMidi;
-    juce::Label statusLabel;
+    juce::Label statusLabel, nudgeLabel;
     std::array<juce::TextButton, numProviders> providers; // any number of them can be on
     juce::TextButton noAi { "Off" };
     std::array<juce::TextButton, 3> styles;
@@ -879,6 +879,13 @@ private:
         playButton.onClick = [this] { processor.clipPlaying = playButton.getToggleState(); };
         saveButton.onClick = [this] { save(); };
         againButton.onClick = [&hum] { hum.askAgain(); };
+        earlierButton.onClick = [this] { processor.nudge (-1); };
+        laterButton.onClick = [this] { processor.nudge (1); };
+        for (auto* b : { &earlierButton, &laterButton })
+            b->setTooltip ("Moves every note by a 1/16. Headphones and audio drivers can make a hum land late: G-Hum allows for the same delay in your next take.");
+        nudgeLabel.setFont (font (13));
+        nudgeLabel.setColour (juce::Label::textColourId, colour::ash);
+        nudgeLabel.setBorderSize ({});
 
         const char* providerTips[] { "Claude Code", "Codex CLI", "Gemini CLI" };
         const auto chooseAis = [this] (int ais)
@@ -939,7 +946,7 @@ private:
         statusLabel.setFont (font (14));
         statusLabel.setMinimumHorizontalScale (0.8f);
 
-        for (auto* c : std::initializer_list<juce::Component*> { &roll, &humButton, &micButton, &clickButton, &playButton, &dragMidi, &saveButton, &againButton, &keyBox, &scaleBox, &direction, &statusLabel })
+        for (auto* c : std::initializer_list<juce::Component*> { &roll, &humButton, &micButton, &clickButton, &playButton, &dragMidi, &saveButton, &againButton, &earlierButton, &laterButton, &nudgeLabel, &keyBox, &scaleBox, &direction, &statusLabel })
             addAndMakeVisible (c);
     }
 
@@ -981,7 +988,12 @@ private:
         keyRow.removeFromLeft (6);
         scaleBox.setBounds (keyRow);
         direction.setBounds (row (30, 10));
-        againButton.setBounds (row (30, 0));
+        againButton.setBounds (row (30, 6));
+        auto nudgeRow = row (24, 0);
+        laterButton.setBounds (nudgeRow.removeFromRight (70));
+        nudgeRow.removeFromRight (4);
+        earlierButton.setBounds (nudgeRow.removeFromRight (70));
+        nudgeLabel.setBounds (nudgeRow);
 
         a = a.reduced (0, 12);
         auto bar = a.removeFromBottom (30);
@@ -1014,6 +1026,7 @@ private:
         direction.setEnabled (s.ais != 0);
         micButton.setButtonText (s.mic.isEmpty() ? "Default microphone" : s.mic);
         againButton.setButtonText (s.ais == 0 ? juce::String ("Transcribe again") : "Ask " + namesOf (s.ais) + " again");
+        nudgeLabel.setText (s.delay > 0 ? "Delay " + juce::String (juce::roundToInt (s.delay * 1000)) + " ms" : juce::String ("Shift by 1/16"), juce::dontSendNotification);
     }
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override
@@ -1028,6 +1041,7 @@ private:
         const bool has = ! processor.clip().notes.empty();
         for (auto* b : std::initializer_list<juce::Component*> { &playButton, &dragMidi, &saveButton }) b->setEnabled (has);
         againButton.setEnabled (hum.canAskAgain() && hum.state() == HumState::idle);
+        for (auto* b : { &earlierButton, &laterButton }) b->setEnabled (has && hum.state() == HumState::idle);
         humButton.repaint();
     }
 
